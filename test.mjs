@@ -13,6 +13,17 @@ function write(p, s) {
   fs.writeFileSync(p, s);
 }
 
+const fakeCodex = `if (tool === "codex") {
+  const dir = process.env.CODEX_HOME ?? H + "/.codex";
+  const file = path.join(dir, "config.toml");
+  if (args[1] === "list") {
+    console.log(process.env.FAKE_CODEX_LIST ?? (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "[]"));
+  } else {
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(file, JSON.stringify([{ name }]));
+  }
+}`;
+
 function createFixture(t, { settings, claudeJson, withSettings = true } = {}) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "t3-link-skill-"));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -42,7 +53,7 @@ fs.appendFileSync(${JSON.stringify(log)}, [tool, process.env.PI_CODING_AGENT_DIR
 const H = process.env.HOME, json = (f) => { fs.mkdirSync(path.dirname(f), { recursive: true }); fs.writeFileSync(f, JSON.stringify({ mcpServers: { [name]: {} } })); };
 if (tool === "pi") json(path.join(process.env.PI_CODING_AGENT_DIR ?? H + "/.pi/agent", "mcp.json"));
 if (tool === "agy") json(H + "/.gemini/config/mcp_config.json");
-if (tool === "codex") { fs.mkdirSync(H + "/.codex", { recursive: true }); fs.appendFileSync(H + "/.codex/config.toml", "[mcp_servers." + name + "]\\n"); }
+${fakeCodex}
 `);
   for (const bin of ["claude", "codex", "pi", "agy"]) {
     const dst = path.join(home, "bin", bin);
@@ -177,37 +188,43 @@ test("Issue #1: rejects unknown flags, malformed --mcp, extra positional args, a
 });
 
 test("Issue #1: Codex config.toml detects single-quoted, double-quoted, spaced, and commented table headers", (t) => {
+  if (spawnSync("codex", ["--version"]).error?.code === "ENOENT") return t.skip("Codex CLI unavailable");
   const srv = { type: "stdio", command: "node", args: ["/x/server.mjs"] };
   const servers = Object.fromEntries(
     ["foo", "foo-bar", "foo#bar", "foo.bar", "crlf-tool", "bar", "baz", "qux"].map((n) => [n, srv]),
   );
-  const { home, log, run } = createFixture(t, { claudeJson: { mcpServers: servers } });
+  const { home, runRaw } = createFixture(t, { claudeJson: { mcpServers: servers } });
 
-  write(path.join(home, ".codex/config.toml"), [
+  write(path.join(home, "config.json"), JSON.stringify({ mode: "allow", instances: ["codex"] }));
+  const run = (...args) => {
+    const result = runRaw(args, { PATH: process.env.PATH });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  const config = path.join(home, ".codex/config.toml");
+  const contents = [
     "[mcp_servers.foo] # trailing note",
     "[mcp_servers.'foo-bar']",
     `[ mcp_servers . "foo#bar" ] # comment with ]`,
     "[mcp_servers.'foo.bar'] # dotted server name",
     "[ mcp_servers . 'crlf-tool' ] # crlf\r",
     "# [mcp_servers.bar]",
-    "[mcp_servers.baz.env]",
-    "[[mcp_servers.qux]]",
-    "",
-  ].join("\n"));
+  ].join('\ncommand = "echo"\n');
+  write(config, contents);
 
   for (const present of ["foo", "foo-bar", "foo#bar", "foo.bar", "crlf-tool"]) {
-    const out = run("allow", ["codex"], "--no-skill", `--mcp=${present}`, "--dry-run");
+    const out = run(`--mcp=${present}`, "--dry-run");
     assert.match(out, new RegExp(`codex \\(codex\\): mcp ${present.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} already in`));
   }
 
-  // Non-dry-run must not invoke codex CLI when already registered via single-quoted key.
-  const realOut = run("allow", ["codex"], "--no-skill", "--mcp=foo-bar");
+  // Non-dry-run must not write when already registered via single-quoted key.
+  const realOut = run("--mcp=foo-bar");
   assert.match(realOut, /codex \(codex\): mcp foo-bar already in/);
-  assert.ok(!fs.existsSync(log));
+  assert.equal(fs.readFileSync(config, "utf8"), contents);
 
-  // Commented-out headers, subtables, and array-of-tables headers must not falsely match.
+  // Commented-out headers and unrelated names must not falsely match.
   for (const absent of ["bar", "baz", "qux"]) {
-    const out = run("allow", ["codex"], "--no-skill", `--mcp=${absent}`, "--dry-run");
+    const out = run(`--mcp=${absent}`, "--dry-run");
     assert.match(out, /codex \(codex\): would add to .*config\.toml/);
   }
 });
@@ -255,7 +272,7 @@ if (tool === "pi") {
   fs.mkdirSync(path.dirname(f), { recursive: true });
   fs.writeFileSync(f, JSON.stringify({ mcpServers: { [name]: {} } }));
 }
-if (tool === "codex") { fs.mkdirSync(H + "/.codex", { recursive: true }); fs.appendFileSync(H + "/.codex/config.toml", "[mcp_servers." + name + "]\\n"); }
+${fakeCodex}
 `);
   for (const bin of ["claude", "codex", "pi", "agy"]) {
     const dst = path.join(home, "bin", bin);
@@ -298,6 +315,55 @@ if (tool === "codex") { fs.mkdirSync(H + "/.codex", { recursive: true }); fs.app
   assert.equal(r.status, 0, r.stderr || r.stdout);
   assert.match(r.stdout, /^pi \(pi\): skill skipped, .* shared with an excluded instance/m);
   assert.match(r.stdout, /^pi \(pi\): mcp skipped, .* shared with an excluded instance/m);
+});
+
+test("Codex checks and adds in the same expanded instance home", (t) => {
+  const { home, run } = createFixture(t);
+  for (const value of ["~/alt", path.join(home, "absolute")]) {
+    const dir = value.replace(/^~/, home);
+    fs.mkdirSync(dir);
+    write(path.join(home, ".t3/userdata/settings.json"), JSON.stringify({
+      providerInstances: { custom: { driver: "codex", environment: [{ name: "CODEX_HOME", value }] } },
+    }));
+    const invoke = (...extra) => run("allow", ["custom"], "--no-skill", "--mcp=tool", ...extra);
+    assert.ok(invoke("--dry-run").includes(path.join(dir, "config.toml")));
+    assert.match(invoke(), /mcp tool added/);
+    assert.ok(fs.existsSync(path.join(dir, "config.toml")));
+    assert.match(invoke(), /mcp tool already in/);
+  }
+  assert.ok(!fs.existsSync(path.join(home, ".codex/config.toml")));
+});
+
+test("Codex list failures never trigger an add or print the response", (t) => {
+  const { home, log, runRaw } = createFixture(t);
+  write(path.join(home, "config.json"), JSON.stringify({ mode: "allow", instances: ["codex"] }));
+  write(path.join(home, ".codex/config.toml"), "# existing file");
+  for (const response of ["secret", '[{"unexpected":"secret"}]', '{"error":"secret"}']) {
+    const result = runRaw(["--mcp=tool"], { FAKE_CODEX_LIST: response });
+    assert.equal(result.status, 1);
+    assert.doesNotMatch(result.stderr + result.stdout, /secret/);
+    assert.doesNotMatch(fs.readFileSync(log, "utf8"), /mcp add/);
+  }
+});
+
+test("real Codex preserves inline registrations and ignores headers in strings", (t) => {
+  if (spawnSync("codex", ["--version"]).error?.code === "ENOENT") return t.skip("Codex CLI unavailable");
+  const { home, runRaw } = createFixture(t);
+  write(path.join(home, "config.json"), JSON.stringify({ mode: "allow", instances: ["codex"] }));
+  const file = path.join(home, ".codex/config.toml");
+  const inline = '[mcp_servers]\ntool = { command = "echo", args = ["old"] }\n';
+  const invoke = () => runRaw(["--mcp=tool"], { PATH: process.env.PATH });
+  write(file, inline);
+  const existing = invoke();
+  assert.equal(fs.readFileSync(file, "utf8"), inline);
+  assert.equal(existing.status, 0, existing.stderr);
+  write(file, 'developer_instructions = """\n[mcp_servers.tool]\n"""\n');
+  assert.match(invoke().stdout, /mcp tool added/);
+  for (const invalid of ["[broken", "[mcp_servers.tool.env]", "[[mcp_servers.tool]]"]) {
+    write(file, invalid);
+    assert.equal(invoke().status, 1);
+    assert.equal(fs.readFileSync(file, "utf8"), invalid);
+  }
 });
 
 test("Issue #2: reports file paths cleanly via fail() for missing settings.json and broken JSON configs", (t) => {
