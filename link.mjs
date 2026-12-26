@@ -48,10 +48,29 @@ function readJson(f, { required = false } = {}) {
   return data;
 }
 
+function runMcpCli(command, args, env) {
+  let cwd;
+  try {
+    if (command === "codex") {
+      if (env.CODEX_HOME) env = { ...env, CODEX_HOME: path.resolve(env.CODEX_HOME) };
+      cwd = fs.mkdtempSync(path.join(os.tmpdir(), "t3-link-skill-codex-"));
+    }
+    return spawnSync(command, args, { cwd, env, encoding: "utf8" });
+  } finally {
+    if (cwd) fs.rmSync(cwd, { recursive: true, force: true });
+  }
+}
+
 // Let the same CLI that writes config.toml interpret inline tables, dotted keys
 // and multiline strings. Never echo the list: it may contain server secrets.
 function hasCodexMcpServer(file, name, env) {
-  const result = spawnSync("codex", ["mcp", "list", "--json"], { env, encoding: "utf8" });
+  try {
+    fs.lstatSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    fail(`cannot inspect ${file}: ${err.message}`);
+  }
+  const result = runMcpCli("codex", ["mcp", "list", "--json"], env);
   if (result.status !== 0) fail(`cannot list Codex MCP servers for ${file}`);
   let servers;
   try {
@@ -259,7 +278,14 @@ function addMcp(i, label) {
   const cmd = i.d.mcp.add(mcpName, server);
   if (!cmd) { failed = true; return console.log(`${label}: mcp skipped, its CLI cannot take this server's headers`); }
   if (dryRun) return console.log(`${label}: would add to ${i.mcpFile}: ${[cmd[0], ...cmd[1]].join(" ")}`);
-  const r = spawnSync(cmd[0], cmd[1], { env, encoding: "utf8" });
+  let r;
+  try {
+    if (i.home) fs.mkdirSync(i.home, { recursive: true });
+    r = runMcpCli(cmd[0], cmd[1], env);
+  } catch (err) {
+    failed = true;
+    return console.log(`${label}: mcp failed: ${err.message}`);
+  }
   const ok = r.status === 0 && i.d.mcp.has(i.mcpFile, mcpName, env);
   failed ||= !ok;
   console.log(ok ? `${label}: mcp ${mcpName} added to ${i.mcpFile}` : `${label}: mcp failed: ${(r.error?.message ?? r.stderr ?? "").trim() || `not found in ${i.mcpFile}`}`);

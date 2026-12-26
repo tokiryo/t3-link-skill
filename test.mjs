@@ -15,6 +15,7 @@ function write(p, s) {
 
 const fakeCodex = `if (tool === "codex") {
   const dir = process.env.CODEX_HOME ?? H + "/.codex";
+  if (process.env.CODEX_HOME && !fs.existsSync(dir)) process.exit(1);
   const file = path.join(dir, "config.toml");
   if (args[1] === "list") {
     console.log(process.env.FAKE_CODEX_LIST ?? (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "[]"));
@@ -68,7 +69,8 @@ ${fakeCodex}
   };
   write(path.join(home, ".claude.json"), JSON.stringify(claudeJson ?? defaultClaude));
 
-  const runRaw = (args, envOverrides = {}) => spawnSync(process.execPath, [linkScript, ...args], {
+  const runRaw = (args, envOverrides = {}, cwd) => spawnSync(process.execPath, [linkScript, ...args], {
+    cwd,
     env: {
       ...process.env,
       HOME: home,
@@ -318,20 +320,74 @@ ${fakeCodex}
 });
 
 test("Codex checks and adds in the same expanded instance home", (t) => {
-  const { home, run } = createFixture(t);
-  for (const value of ["~/alt", path.join(home, "absolute")]) {
-    const dir = value.replace(/^~/, home);
-    fs.mkdirSync(dir);
+  for (const relative of [true, false]) {
+    const { home, log, run } = createFixture(t);
+    const dir = path.join(home, "alt");
+    const value = relative ? "~/alt" : dir;
     write(path.join(home, ".t3/userdata/settings.json"), JSON.stringify({
       providerInstances: { custom: { driver: "codex", environment: [{ name: "CODEX_HOME", value }] } },
     }));
     const invoke = (...extra) => run("allow", ["custom"], "--no-skill", "--mcp=tool", ...extra);
     assert.ok(invoke("--dry-run").includes(path.join(dir, "config.toml")));
+    assert.ok(!fs.existsSync(dir));
+    assert.ok(!fs.existsSync(log));
     assert.match(invoke(), /mcp tool added/);
     assert.ok(fs.existsSync(path.join(dir, "config.toml")));
     assert.match(invoke(), /mcp tool already in/);
+    assert.ok(!fs.existsSync(path.join(home, ".codex/config.toml")));
   }
-  assert.ok(!fs.existsSync(path.join(home, ".codex/config.toml")));
+});
+
+test("Codex rejects invalid home paths without calling the CLI", (t) => {
+  const { home, log, runRaw } = createFixture(t);
+  write(path.join(home, "config.json"), JSON.stringify({ mode: "allow", instances: ["codex"] }));
+  const dir = path.join(home, ".codex");
+  write(dir, "not a directory");
+  const invalid = runRaw(["--mcp=tool", "--dry-run"]);
+  assert.equal(invalid.status, 1);
+  assert.match(invalid.stderr, /ENOTDIR/);
+  fs.unlinkSync(dir);
+  fs.symlinkSync("missing", dir, "dir");
+  const failed = runRaw(["--mcp=tool"]);
+  assert.equal(failed.status, 1);
+  assert.match(failed.stdout, /codex \(codex\): mcp failed:/);
+  assert.ok(!fs.existsSync(log));
+});
+
+test("real Codex ignores trusted project servers and malformed project config", (t) => {
+  if (spawnSync("codex", ["--version"]).error?.code === "ENOENT") return t.skip("Codex CLI unavailable");
+  const { home, runRaw } = createFixture(t);
+  write(path.join(home, "config.json"), JSON.stringify({ mode: "allow", instances: ["codex"] }));
+  const project = path.join(home, "project");
+  const local = path.join(project, ".codex/config.toml");
+  const user = path.join(home, ".codex/config.toml");
+  fs.mkdirSync(path.join(project, ".git"), { recursive: true });
+  for (const contents of ['[mcp_servers.tool]\ncommand = "echo"\n', "[broken"]) {
+    write(user, '[projects.' + JSON.stringify(project) + ']\ntrust_level = "trusted"\n');
+    write(local, contents);
+    const result = runRaw(["--mcp=tool"], { PATH: process.env.PATH }, project);
+    assert.equal(result.status, 0, result.stderr || result.stdout);
+    assert.match(result.stdout, /mcp tool added/);
+    assert.match(fs.readFileSync(user, "utf8"), /\[mcp_servers\.tool\]/);
+    assert.equal(fs.readFileSync(local, "utf8"), contents);
+  }
+});
+
+test("real Codex creates a missing CODEX_HOME only on MCP registration", (t) => {
+  if (spawnSync("codex", ["--version"]).error?.code === "ENOENT") return t.skip("Codex CLI unavailable");
+  const { home, runRaw } = createFixture(t, { settings: {
+    providerInstances: { codex: { environment: [{ name: "CODEX_HOME", value: "~/alt" }] } },
+  } });
+  write(path.join(home, "config.json"), JSON.stringify({ mode: "allow", instances: ["codex"] }));
+  const invoke = (...extra) => runRaw(["--mcp=tool", ...extra], { PATH: process.env.PATH });
+  const dry = invoke("--dry-run");
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.match(dry.stdout, /would add to .*alt\/config\.toml/);
+  assert.ok(!fs.existsSync(path.join(home, "alt")));
+  const added = invoke();
+  assert.equal(added.status, 0, added.stderr || added.stdout);
+  assert.match(fs.readFileSync(path.join(home, "alt/config.toml"), "utf8"), /\[mcp_servers\.tool\]/);
+  assert.match(invoke().stdout, /mcp tool already in/);
 });
 
 test("Codex list failures never trigger an add or print the response", (t) => {
