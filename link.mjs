@@ -6,10 +6,11 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
 const HOME = os.homedir();
-const here = path.dirname(new URL(import.meta.url).pathname);
+const here = path.dirname(fileURLToPath(import.meta.url));
 const t3Home = process.env.T3CODE_HOME ?? path.join(HOME, ".t3");
 const configPath = process.env.T3_LINK_SKILL_CONFIG ?? path.join(here, "config.json");
 const expand = (p) => (p === "~" ? HOME : p.startsWith("~/") ? path.join(HOME, p.slice(2)) : p);

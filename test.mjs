@@ -4,9 +4,10 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import test from "node:test";
 
-const linkScript = new URL("link.mjs", import.meta.url).pathname;
+const linkScript = fileURLToPath(new URL("link.mjs", import.meta.url));
 
 function write(p, s) {
   fs.mkdirSync(path.dirname(p), { recursive: true });
@@ -360,4 +361,18 @@ test("Issue #2: reports file paths cleanly via fail() for missing settings.json 
     assert.ok(r.stderr.includes(piMcpPath));
     assert.doesNotMatch(r.stderr, /at JSON\.parse|SyntaxError:/);
   }
+});
+
+test("uses the adjacent allow list when the install path contains spaces and Japanese", (t) => {
+  const { home, linked } = createFixture(t, { settings: {} });
+  const install = path.join(home, "技能 tools");
+  write(path.join(install, "config.json"), JSON.stringify({ mode: "allow", instances: ["codex"] }));
+  fs.copyFileSync(linkScript, path.join(install, "link.mjs"));
+  const env = { ...process.env, HOME: home, T3CODE_HOME: path.join(home, ".t3") };
+  delete env.T3_LINK_SKILL_CONFIG;
+  const result = spawnSync(process.execPath, [path.join(install, "link.mjs"), path.join(home, "src/demo")],
+    { env, encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.ok(linked(".codex/skills"));
+  assert.ok(!linked(".claude/skills"));
 });
