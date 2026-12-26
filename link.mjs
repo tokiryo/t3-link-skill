@@ -49,82 +49,41 @@ function readJson(f, { required = false } = {}) {
   return data;
 }
 
-function parseTomlTableHeader(line) {
-  const s = line.replace(/\r$/, "");
-  let i = 0;
-  const skipWs = () => { while (i < s.length && (s[i] === " " || s[i] === "\t")) i++; };
-  skipWs();
-  if (s[i] !== "[" || s[i + 1] === "[") return null;
-  i++;
-  const keys = [];
-  while (true) {
-    skipWs();
-    if (i >= s.length) return null;
-    if (s[i] === '"') {
-      i++;
-      let key = "";
-      while (i < s.length && s[i] !== '"') {
-        if (s[i] === "\\") {
-          i++;
-          if (i >= s.length) return null;
-          const esc = s[i++];
-          if (esc === "b") key += "\b";
-          else if (esc === "t") key += "\t";
-          else if (esc === "n") key += "\n";
-          else if (esc === "f") key += "\f";
-          else if (esc === "r") key += "\r";
-          else if (esc === '"') key += '"';
-          else if (esc === "\\") key += "\\";
-          else if (esc === "u" || esc === "U") {
-            const len = esc === "u" ? 4 : 8;
-            const hex = s.slice(i, i + len);
-            if (hex.length !== len || !/^[0-9A-Fa-f]+$/.test(hex)) return null;
-            const cp = parseInt(hex, 16);
-            if (cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) return null;
-            key += String.fromCodePoint(cp);
-            i += len;
-          } else return null;
-        } else {
-          key += s[i++];
-        }
-      }
-      if (s[i] !== '"') return null;
-      i++;
-      keys.push(key);
-    } else if (s[i] === "'") {
-      i++;
-      const start = i;
-      while (i < s.length && s[i] !== "'") i++;
-      if (s[i] !== "'") return null;
-      keys.push(s.slice(start, i));
-      i++;
-    } else {
-      const start = i;
-      while (i < s.length && /[A-Za-z0-9_-]/.test(s[i])) i++;
-      if (i === start) return null;
-      keys.push(s.slice(start, i));
+function runMcpCli(command, args, env) {
+  let cwd;
+  try {
+    if (command === "codex") {
+      if (env.CODEX_HOME) env = { ...env, CODEX_HOME: path.resolve(env.CODEX_HOME) };
+      cwd = fs.mkdtempSync(path.join(os.tmpdir(), "t3-link-skill-codex-"));
     }
-    skipWs();
-    if (s[i] === ".") {
-      i++;
-      continue;
-    }
-    if (s[i] === "]") {
-      i++;
-      break;
-    }
-    return null;
+    return spawnSync(command, args, { cwd, env, encoding: "utf8" });
+  } finally {
+    if (cwd) fs.rmSync(cwd, { recursive: true, force: true });
   }
-  skipWs();
-  if (i < s.length && s[i] !== "#") return null;
-  return keys;
 }
 
-const hasCodexMcpServer = (file, name) =>
-  readText(file).split("\n").some((l) => {
-    const keys = parseTomlTableHeader(l);
-    return keys !== null && keys.length === 2 && keys[0] === "mcp_servers" && keys[1] === name;
-  });
+// Let the same CLI that writes config.toml interpret inline tables, dotted keys
+// and multiline strings. Never echo the list: it may contain server secrets.
+function hasCodexMcpServer(file, name, env) {
+  try {
+    fs.lstatSync(file);
+  } catch (err) {
+    if (err?.code === "ENOENT") return false;
+    fail(`cannot inspect ${file}: ${err.message}`);
+  }
+  const result = runMcpCli("codex", ["mcp", "list", "--json"], env);
+  if (result.status !== 0) fail(`cannot list Codex MCP servers for ${file}`);
+  let servers;
+  try {
+    servers = JSON.parse(result.stdout);
+  } catch {
+    fail(`invalid Codex MCP list for ${file}`);
+  }
+  if (!Array.isArray(servers) || !servers.every((s) => typeof s?.name === "string")) {
+    fail(`unexpected Codex MCP list for ${file}`);
+  }
+  return servers.some((s) => s.name === name);
+}
 
 function canonicalPath(p) {
   if (!p) return p;
@@ -314,14 +273,21 @@ function linkSkill(i, label) {
 function addMcp(i, label) {
   if (!i.mcpFile) return console.log(`${label}: mcp skipped, no known MCP config for driver ${i.driver}`);
   if (blockedMcp.has(i.mcpFileKey)) return console.log(`${label}: mcp skipped, ${i.mcpFile} is shared with an excluded instance`);
-  if (i.d.mcp.has(i.mcpFile, mcpName)) return console.log(`${label}: mcp ${mcpName} already in ${i.mcpFile}`);
+  const env = { ...process.env };
+  if (i.d.variable) { delete env[i.d.variable]; if (i.env[i.d.variable]) env[i.d.variable] = i.home; }
+  if (i.d.mcp.has(i.mcpFile, mcpName, env)) return console.log(`${label}: mcp ${mcpName} already in ${i.mcpFile}`);
   const cmd = i.d.mcp.add(mcpName, server);
   if (!cmd) { failed = true; return console.log(`${label}: mcp skipped, its CLI cannot take this server's headers`); }
   if (dryRun) return console.log(`${label}: would add to ${i.mcpFile}: ${[cmd[0], ...cmd[1]].join(" ")}`);
-  const env = { ...process.env };
-  if (i.d.variable) { delete env[i.d.variable]; if (i.env[i.d.variable]) env[i.d.variable] = i.env[i.d.variable]; }
-  const r = spawnSync(cmd[0], cmd[1], { env, encoding: "utf8" });
-  const ok = r.status === 0 && i.d.mcp.has(i.mcpFile, mcpName);
+  let r;
+  try {
+    if (i.home) fs.mkdirSync(i.home, { recursive: true });
+    r = runMcpCli(cmd[0], cmd[1], env);
+  } catch (err) {
+    failed = true;
+    return console.log(`${label}: mcp failed: ${err.message}`);
+  }
+  const ok = r.status === 0 && i.d.mcp.has(i.mcpFile, mcpName, env);
   failed ||= !ok;
   console.log(ok ? `${label}: mcp ${mcpName} added to ${i.mcpFile}` : `${label}: mcp failed: ${(r.error?.message ?? r.stderr ?? "").trim() || `not found in ${i.mcpFile}`}`);
 }
